@@ -19,12 +19,24 @@ import CoreGraphics
 /// 这里用系统最高质量的 HEVC 预设，视觉上几乎无损。
 enum VideoRotator {
 
-    /// 源视频的 tkhd 矩阵是否需要物理旋转
+    /// 源视频是否需要物理旋转成竖屏。
+    ///
+    /// v5.3 修复（2026-11-30 真机资源体检）：
+    /// 旧版只看「有没有旋转矩阵」，漏掉了「横屏物理编码 + 单位矩阵」这一类。
+    /// 真机失败产物 out_live 就是 1920×1080 + 单位矩阵——从抖音/相册导出的
+    /// 横屏视频常见这种，代码判定「不用转」，直接输出横屏，而实况配对视频
+    /// 必须是物理竖屏（1080×1920），导致封面(1080×1920 竖图)与视频(1920×1080 横)
+    /// 比例不符 → 壁纸显示「不可用」。
+    ///
+    /// 新判据：只要**显示出来不是竖屏**（高 ≤ 宽），就必须旋转到竖屏。
+    /// 已经物理竖屏 + 单位矩阵的（真机自拍样本那种）保持零重编码直通。
     static func needsRotation(_ t: AVAssetTrack) -> Bool {
         let m = t.preferredTransform
-        let identity = abs(m.a - 1) < 0.01 && abs(m.b) < 0.01
-            && abs(m.c) < 0.01 && abs(m.d - 1) < 0.01
-        return !identity
+        let disp = t.naturalSize.applying(m)
+        let dispW = abs(disp.width), dispH = abs(disp.height)
+        // 显示尺寸无效时不折腾源文件；否则只要不是明确竖屏就转
+        guard dispW > 0, dispH > 0 else { return false }
+        return dispH <= dispW
     }
 
     /// 旋转导出为物理竖屏的 MOV（HEVC 最高质量）。同步等待，带硬超时。
@@ -43,8 +55,20 @@ enum VideoRotator {
         let tf = vTrack.preferredTransform
         let natural = vTrack.naturalSize
         let disp = natural.applying(tf)
-        let renderW = max(2, Int(abs(disp.width).rounded()))
-        let renderH = max(2, Int(abs(disp.height).rounded()))
+        let dispW = abs(disp.width), dispH = abs(disp.height)
+
+        // v5.3：显示尺寸是横屏（高≤宽）但矩阵是单位阵时，说明源是横屏物理编码，
+        // 必须自己补一个 90° 旋转把它转成竖屏。已有的旋转矩阵则照用。
+        let matrixIsIdentity = abs(tf.a - 1) < 0.01 && abs(tf.b) < 0.01
+            && abs(tf.c) < 0.01 && abs(tf.d - 1) < 0.01
+        let needForcedPortrait = dispH <= dispW && matrixIsIdentity
+        let effectiveTF: CGAffineTransform = needForcedPortrait
+            ? VideoRotator.portraitTransform(for: natural) : tf
+
+        // 渲染尺寸取「旋转后」的宽高：横屏源补 90° 后变成 1080×1920
+        let rotated = natural.applying(effectiveTF)
+        let renderW = max(2, Int(abs(rotated.width).rounded()))
+        let renderH = max(2, Int(abs(rotated.height).rounded()))
         // 渲染尺寸强制偶数（HEVC 要求）
         let rw = renderW % 2 == 0 ? renderW : renderW + 1
         let rh = renderH % 2 == 0 ? renderH : renderH + 1
@@ -52,7 +76,8 @@ enum VideoRotator {
         let total = CMTimeGetSeconds(asset.duration)
         let use = min(total, maxSeconds > 0.2 ? maxSeconds : 2.9)
         let fps = max(24, min(60, Int(vTrack.nominalFrameRate.rounded())))
-        Diag.log("旋转：源编码 \(Int(natural.width))×\(Int(natural.height)) → 渲染 \(rw)×\(rh) · \(fps)fps · 取 \(String(format: "%.2f", use))s")
+        Diag.log("旋转：源编码 \(Int(natural.width))×\(Int(natural.height)) 矩阵=\(matrixIsIdentity ? "单位" : "非单位")"
+                 + " → 渲染 \(rw)×\(rh) · \(fps)fps · 取 \(String(format: "%.2f", use))s")
 
         let comp = AVMutableVideoComposition()
         comp.renderSize = CGSize(width: rw, height: rh)
@@ -61,7 +86,7 @@ enum VideoRotator {
         inst.timeRange = CMTimeRange(start: .zero,
                                      duration: CMTime(seconds: use, preferredTimescale: 600))
         let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: vTrack)
-        layer.setTransform(tf, at: .zero)
+        layer.setTransform(effectiveTF, at: .zero)
         inst.layerInstructions = [layer]
         comp.instructions = [inst]
 
@@ -90,5 +115,19 @@ enum VideoRotator {
         let outBytes = (try? FileManager.default.attributesOfItem(atPath: outputURL.path)[.size] as? NSNumber)?.doubleValue ?? 0
         Diag.log("旋转完成 · \(String(format: "%.1f", outBytes / 1_048_576.0))MB")
         return use
+    }
+
+    /// 给「横屏物理编码 + 单位矩阵」的源构造一个 90° 旋转 + 平移补偿矩阵，
+    /// 输出物理竖屏（natural.width×natural.height → height×width）。
+    ///
+    /// AVMutableVideoCompositionLayerInstruction 的 transform 绕原点应用，
+    /// 纯 rotated(by:) 会让画面整体偏移出渲染框——必须按苹果官方
+    /// "Rotating a Video" 的做法补 tx。这里 tx = natural.height，
+    /// 使旋转后的 x'∈[-h,0] 平移到 [0,h]，正好落进 renderSize。
+    private static func portraitTransform(for natural: CGSize) -> CGAffineTransform {
+        // 逆时针 90°：[a=0 b=1 c=-1 d=0]；x'= -y+tx, y'= x
+        // 源 x∈[0,w] y∈[0,h] → x'∈[-h+tx, tx], y'∈[0,w]；取 tx=h → x'∈[0,h]
+        return CGAffineTransform(a: 0, b: 1, c: -1, d: 0,
+                                 tx: natural.height, ty: 0)
     }
 }
